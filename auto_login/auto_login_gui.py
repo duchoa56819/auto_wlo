@@ -31,6 +31,7 @@ THEME = {
     "btn_stop": "#f38ba8",
     "log_bg": "#181825",
     "log_fg": "#cdd6f4",
+    "input_bg": "#181825",
     "table_bg": "#1e1e2e",
     "table_fg": "#cdd6f4",
     "table_select": "#45475a",
@@ -290,6 +291,21 @@ class WloMultiClientGui(tk.Tk):
         )
         self.btn_run_single.pack(fill="x", pady=3)
 
+        # Tùy chọn chạy Song song Pipeline hay Tuần tự
+        self.var_parallel_mode = tk.BooleanVar(value=True)
+        chk_parallel = tk.Checkbutton(
+            card_run,
+            text="⚡ Chạy song song (Pipeline: mở game & lấy OTP cùng lúc)",
+            variable=self.var_parallel_mode,
+            font=("Segoe UI", 9, "bold"),
+            bg=THEME["card_bg"],
+            fg=THEME["accent"],
+            selectcolor=THEME["input_bg"],
+            activebackground=THEME["card_bg"],
+            activeforeground=THEME["accent"],
+        )
+        chk_parallel.pack(anchor="w", pady=(2, 2))
+
         # Nút Đăng nhập Hàng loạt (Multi-client)
         self.btn_run_multi = tk.Button(
             card_run,
@@ -544,6 +560,13 @@ class WloMultiClientGui(tk.Tk):
                     if f"BƯỚC {i}/11" in msg:
                         self.after(0, self.update_step_status, i, msg.split("]")[-1].strip())
                         break
+            elif "[PHA " in msg:
+                tag = "accent"
+                pha_map = {"[PHA 1/4]": 2, "[PHA 2/4]": 6, "[PHA 3/4]": 9, "[PHA 4/4]": 11}
+                for key, val in pha_map.items():
+                    if key in msg:
+                        self.after(0, self.update_step_status, val, msg.split("]")[-1].strip())
+                        break
             elif "⏱️" in msg or "[-]" in msg:
                 tag = "warning"
             self.after(0, self.log, msg, tag)
@@ -599,12 +622,15 @@ class WloMultiClientGui(tk.Tk):
         self.set_running_ui(True)
         self.progress_bar["value"] = 0
 
+        is_parallel = self.var_parallel_mode.get()
+
         def runner():
             try:
                 auto_login.run_multi_client_logins(
                     clients_to_run=enabled_clients,
                     log_fn=self.make_logger(),
                     cancel_check=lambda: self.abort_requested,
+                    parallel=is_parallel,
                 )
             except Exception as e:
                 self.after(0, self.log, f"[!] Ngoại lệ: {e}", "error")

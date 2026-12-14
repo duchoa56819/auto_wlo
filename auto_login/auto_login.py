@@ -14,6 +14,7 @@ from ctypes import wintypes
 import subprocess
 import argparse
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 # Thiết lập encoding utf-8 cho console Windows
 if sys.platform == "win32":
@@ -31,13 +32,13 @@ import pyperclip
 pyautogui.FAILSAFE = False
 
 # ==================== ĐƯỜNG DẪN MẶC ĐỊNH ====================
+CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_GAME_DIR = r"D:\_Games\WLO_International_Client\WLOI - Eng"
 DEFAULT_APROXY_PATH = os.path.join(DEFAULT_GAME_DIR, "aProxy.exe")
-DEFAULT_AUTO_LOGIN_DIR = os.path.join(DEFAULT_GAME_DIR, "auto_login")
+DEFAULT_AUTO_LOGIN_DIR = CURRENT_DIR
 DEFAULT_ACCOUNTS_PATH = os.path.join(DEFAULT_AUTO_LOGIN_DIR, "accounts.json")
 DEFAULT_GET_OTP_PATH = os.path.join(DEFAULT_AUTO_LOGIN_DIR, "get_otp.py")
 
-CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CLIENTS_CONFIG = os.path.join(CURRENT_DIR, "clients_config.json")
 if not os.path.exists(DEFAULT_CLIENTS_CONFIG):
     DEFAULT_CLIENTS_CONFIG = os.path.join(DEFAULT_AUTO_LOGIN_DIR, "clients_config.json")
@@ -175,9 +176,11 @@ def find_powershell_verify_dialog():
     return found
 
 
-def find_game_window(proc_name: str = "alogin"):
-    """Tìm cửa sổ của game WLO client."""
-    found = []
+def find_game_window(proc_name: str = "alogin", target_pid: int | None = None):
+    """Tìm cửa sổ của game WLO client (ưu tiên khớp chính xác PID hoặc tên tiến trình)."""
+    exact_pid_matches = []
+    exact_name_matches = []
+    fallback_matches = []
     clean_proc = os.path.basename(proc_name).lower().replace(".exe", "")
 
     def callback(hwnd, lparam):
@@ -192,15 +195,30 @@ def find_game_window(proc_name: str = "alogin"):
             GetClassNameW(hwnd, c_buff, 256)
             cname = c_buff.value
 
-            if clean_proc in pname or "alogin" in pname or cname in ("TForm3", "TForm1"):
-                found.append((hwnd, pname, pid.value, cname))
+            if target_pid is not None and pid.value == target_pid:
+                # Ưu tiên cửa sổ chính TForm1/TForm3 của đúng PID
+                if cname in ("TForm1", "TForm3"):
+                    exact_pid_matches.insert(0, (hwnd, pname, pid.value, cname))
+                else:
+                    exact_pid_matches.append((hwnd, pname, pid.value, cname))
+            elif clean_proc and pname.replace(".exe", "") == clean_proc:
+                if cname in ("TForm1", "TForm3"):
+                    exact_name_matches.insert(0, (hwnd, pname, pid.value, cname))
+                else:
+                    exact_name_matches.append((hwnd, pname, pid.value, cname))
+            elif target_pid is None and ("alogin" in pname or cname in ("TForm3", "TForm1")):
+                fallback_matches.append((hwnd, pname, pid.value, cname))
         return True
 
     EnumWindows(EnumWindowsProc(callback), 0)
-    return found[0] if found else None
+    if exact_pid_matches:
+        return exact_pid_matches[0]
+    if exact_name_matches:
+        return exact_name_matches[0]
+    return fallback_matches[0] if fallback_matches else None
 
 
-def get_game_window_pos(exe_name: str = "alogin"):
+def get_game_window_pos(exe_name: str = "alogin", target_pid: int | None = None):
     """
     Tìm vị trí (left, top) của cửa sổ game thực tế (TForm1).
     Nếu cửa sổ ở vị trí chuẩn góc trên bên trái màn hình (left ~ 0, top ~ 0) thì trả về (0, 0).
@@ -222,7 +240,12 @@ def get_game_window_pos(exe_name: str = "alogin"):
             GetClassNameW(hwnd, c_buff, 256)
             cname = c_buff.value
 
-            if (clean_proc in pname or "alogin" in pname) and cname == "TForm1":
+            if target_pid is not None:
+                match = (pid.value == target_pid)
+            else:
+                match = (pname.replace(".exe", "") == clean_proc) or (clean_proc in pname) or ("alogin" in pname)
+
+            if match and cname == "TForm1":
                 r = RECT()
                 GetWindowRect(hwnd, ctypes.byref(r))
                 if (r.right - r.left) >= 600 and (r.bottom - r.top) >= 400:
@@ -513,13 +536,15 @@ def run_single_client_login(
     time.sleep(1.0)
 
     # -------------------------------------------------------------------------
-    # BƯỚC 6: Double-Click Screen: (346, 473) vào ô ID -> chờ 0.5s
+    # BƯỚC 6: Double-Click Screen: (346, 473) vào ô ID -> chờ 2.5s (0.5s + 2.0s)
     # -------------------------------------------------------------------------
     if cancel_check(): return False
     pos3 = COORDS["input_user"]
-    log_fn(f"\n[BƯỚC 6/11] Double-Click Screen: {pos3} (Vào ô ID)...")
+    log_fn(f"\n[BƯỚC 6/11] Double-Click Screen: {pos3} (Vào ô ID, chờ 2.5s)...")
     pyautogui.doubleClick(pos3[0], pos3[1])
-    time.sleep(0.5)
+    for _ in range(5):
+        if cancel_check(): return False
+        time.sleep(0.5)
 
     # -------------------------------------------------------------------------
     # BƯỚC 7: Điền thông tin đăng nhập: gõ ID, tab, pass, enter
@@ -650,10 +675,379 @@ def run_single_client_login(
 
 # ==================== ĐĂNG NHẬP HÀNG LOẠT (MULTI-CLIENT) ====================
 
-def run_multi_client_logins(clients_to_run: list, log_fn=print, cancel_check=lambda: False) -> int:
+def _split_clients_into_email_batches(clients_to_run: list) -> list[list]:
+    """
+    Tự động chia danh sách client thành các đợt (batch) sao cho trong cùng 1 đợt
+    KHÔNG có 2 client nào dùng trùng địa chỉ Gmail (tránh đè mã OTP của nhau).
+    """
+    batches: list[list] = []
+    for client in clients_to_run:
+        em = client.get("email", "").strip().lower()
+        placed = False
+        for batch in batches:
+            batch_emails = {c.get("email", "").strip().lower() for c in batch}
+            if not em or em not in batch_emails:
+                batch.append(client)
+                placed = True
+                break
+        if not placed:
+            batches.append([client])
+    return batches
+
+
+def _ensure_aproxy_running(game_dir: str, aproxy_exe: str, log_fn=print, cancel_check=lambda: False) -> bool:
+    if cancel_check():
+        return False
+    log_fn("\n[BƯỚC 1/11] Kiểm tra tiến trình aProxy.exe...")
+    if is_process_running("aProxy.exe"):
+        log_fn("  [✓] aProxy.exe ĐÃ ĐANG CHẠY. Bỏ qua khởi động aProxy.")
+        return True
+    if not os.path.exists(aproxy_exe):
+        log_fn(f"  [!] LỖI: Không tìm thấy file {aproxy_exe}!")
+        return False
+    log_fn(f"  [+] Đang khởi động: {aproxy_exe}")
+    subprocess.Popen([aproxy_exe], cwd=game_dir)
+    time.sleep(2.0)
+    pyautogui.press("enter")
+    time.sleep(1.0)
+    log_fn("  [✓] Đã khởi chạy aProxy.exe thành công.")
+    return True
+
+
+def _adjust_coord_for_window(base_coord: tuple[int, int], win_pos: tuple[int, int] | None) -> tuple[int, int]:
+    if win_pos and (win_pos[0] > 50 or win_pos[1] > 50):
+        return (win_pos[0] + base_coord[0], win_pos[1] + base_coord[1])
+    return base_coord
+
+
+def _drive_client_to_otp(
+    item: dict,
+    known_ps_hwnds: set,
+    log_fn=print,
+    cancel_check=lambda: False,
+) -> bool:
+    """
+    Chạy Bước 3 -> Bước 8 cho 1 client đã mở sẵn tiến trình (PID), kích hoạt gửi OTP
+    và bắt chính xác HWND hộp thoại PowerShell ('Verify Code') vừa mở ra.
+    """
+    c_name = item["name"]
+    exe_name = item["exe"]
+    pid = item["pid"]
+    username = item["user"]
+    password = item["pass"]
+    char_slot = item["char_slot"]
+    char_info = CHAR_COORDS.get(char_slot, CHAR_COORDS[1])
+
+    log_fn(f"\n>>> [UI PIPELINE] Đang thao tác trên cửa sổ: {c_name} (PID: {pid}) <<<")
+
+    # Chờ cửa sổ của đúng PID xuất hiện
+    gw = None
+    t_wait = time.time()
+    while time.time() - t_wait < 15.0:
+        if cancel_check():
+            return False
+        gw = find_game_window(exe_name, target_pid=pid)
+        if gw:
+            break
+        time.sleep(0.25)
+
+    if gw:
+        force_foreground_window(gw[0])
+        time.sleep(0.3)
+
+    # BƯỚC 3: Enter 1 -> Enter 2 -> Server List Banner
+    log_fn(f"  [BƯỚC 3/11] [{c_name}] Bấm 2 lần Enter & chờ bảng Server...")
+    scan_for_image_template(
+        BTN_ENTER1_TEMPLATE_PATH, name=f"Enter 1 ({c_name})",
+        timeout=20.0, confidence=0.80, log_fn=log_fn, cancel_check=cancel_check,
+    )
+    gw = find_game_window(exe_name, target_pid=pid)
+    if gw:
+        force_foreground_window(gw[0])
+        time.sleep(0.25)
+    pyautogui.press("enter")
+    time.sleep(0.4)
+
+    if cancel_check():
+        return False
+    scan_for_image_template(
+        BTN_ENTER2_TEMPLATE_PATH, name=f"Enter 2 ({c_name})",
+        timeout=20.0, confidence=0.80, log_fn=log_fn, cancel_check=cancel_check,
+    )
+    gw = find_game_window(exe_name, target_pid=pid)
+    if gw:
+        force_foreground_window(gw[0])
+        time.sleep(0.25)
+    pyautogui.press("enter")
+    time.sleep(0.4)
+
+    if cancel_check():
+        return False
+    scan_for_server_list_banner(timeout=25.0, log_fn=log_fn, cancel_check=cancel_check)
+
+    gw = find_game_window(exe_name, target_pid=pid)
+    if gw:
+        force_foreground_window(gw[0])
+        time.sleep(0.35)
+
+    win_pos = get_game_window_pos(exe_name, target_pid=pid)
+
+    # BƯỚC 4: Click Server WLOI
+    if cancel_check():
+        return False
+    pos1 = _adjust_coord_for_window(COORDS["click_1"], win_pos)
+    log_fn(f"  [BƯỚC 4/11] [{c_name}] Click Server: {pos1}...")
+    pyautogui.click(pos1[0], pos1[1])
+    time.sleep(1.0)
+
+    # BƯỚC 5: Click xác nhận
+    if cancel_check():
+        return False
+    pos2 = _adjust_coord_for_window(COORDS["click_2"], win_pos)
+    log_fn(f"  [BƯỚC 5/11] [{c_name}] Click tiếp: {pos2}...")
+    pyautogui.click(pos2[0], pos2[1])
+    time.sleep(1.0)
+
+    # BƯỚC 6: Double-Click vào ô ID -> chờ 2.5s (0.5s + 2.0s)
+    if cancel_check():
+        return False
+    pos3 = _adjust_coord_for_window(COORDS["input_user"], win_pos)
+    log_fn(f"  [BƯỚC 6/11] [{c_name}] Double-Click ô ID: {pos3} (chờ 2.5s)...")
+    pyautogui.doubleClick(pos3[0], pos3[1])
+    for _ in range(5):
+        if cancel_check():
+            return False
+        time.sleep(0.5)
+
+    # BƯỚC 7: Gõ ID, Tab, Pass, Enter
+    if cancel_check():
+        return False
+    log_fn(f"  [BƯỚC 7/11] [{c_name}] Điền tài khoản '{username}'...")
+    for k in ("ctrl", "alt", "shift"):
+        try:
+            pyautogui.keyUp(k)
+        except Exception:
+            pass
+    time.sleep(0.05)
+
+    for _ in range(12):
+        pyautogui.press("backspace")
+    time.sleep(0.1)
+    pyautogui.write(username, interval=0.05)
+    time.sleep(0.2)
+    pyautogui.press("tab")
+    time.sleep(0.2)
+    for _ in range(12):
+        pyautogui.press("backspace")
+    time.sleep(0.1)
+    pyautogui.write(password, interval=0.05)
+    time.sleep(0.2)
+    pyautogui.press("enter")
+    time.sleep(1.5)
+
+    # BƯỚC 8: Chọn nhân vật để kích hoạt gửi OTP & ghi nhận HWND PowerShell mới xuất hiện
+    if cancel_check():
+        return False
+    win_pos = get_game_window_pos(exe_name, target_pid=pid)
+    if win_pos and (win_pos[0] > 50 or win_pos[1] > 50):
+        wx, wy = char_info["window"]
+        target_click = (win_pos[0] + wx, win_pos[1] + wy)
+    else:
+        target_click = char_info["screen"]
+
+    before_ps = {h for h, *_ in find_powershell_verify_dialog()} | known_ps_hwnds
+    log_fn(f"  [BƯỚC 8/11] [{c_name}] Chọn {char_info['name']} tại {target_click} (Kích hoạt gửi OTP)...")
+    pyautogui.click(target_click[0], target_click[1])
+    item["otp_triggered_at"] = time.time()
+
+    # Chờ nhanh tối đa 3.5s để bắt chính xác HWND hộp thoại PowerShell vừa bật lên cho client này
+    t_ps = time.time()
+    while time.time() - t_ps < 3.5:
+        if cancel_check():
+            return False
+        cur_ps = find_powershell_verify_dialog()
+        new_dialogs = [d for d in cur_ps if d[0] not in before_ps]
+        if new_dialogs:
+            item["ps_hwnd"] = new_dialogs[0][0]
+            known_ps_hwnds.add(new_dialogs[0][0])
+            log_fn(f"  [✓] [{c_name}] Đã ghép hộp thoại OTP (HWND: {item['ps_hwnd']})")
+            break
+        time.sleep(0.2)
+
+    return True
+
+
+def run_parallel_client_logins(
+    clients_to_run: list,
+    game_dir: str = DEFAULT_GAME_DIR,
+    aproxy_exe: str = DEFAULT_APROXY_PATH,
+    accounts_json: str = DEFAULT_ACCOUNTS_PATH,
+    otp_script_dir: str = DEFAULT_AUTO_LOGIN_DIR,
+    log_fn=print,
+    cancel_check=lambda: False,
+) -> int:
+    """
+    Đăng nhập song song theo cơ chế Pipeline đa luồng:
+    - Tự tách batch nếu có client dùng trùng Gmail (tránh đè OTP).
+    - Pha 1: Khởi chạy tất cả alogin-*.exe trong batch cùng lúc.
+    - Pha 2: Focus nhanh từng cửa sổ làm Bước 3 -> 8 & gắn chính xác HWND hộp thoại OTP.
+    - Pha 3: Chờ đủ 10s (tính từ lúc từng acc kích hoạt OTP) và lấy OTP SONG SONG trên tất cả Gmail.
+    - Pha 4: Dán OTP vào đúng HWND của từng client và nhấn Enter.
+    """
+    total = len(clients_to_run)
+    if total <= 1:
+        return run_multi_client_logins(clients_to_run, log_fn=log_fn, cancel_check=cancel_check, parallel=False)
+
+    t_start_all = time.time()
+    batches = _split_clients_into_email_batches(clients_to_run)
+    log_fn("=" * 60)
+    log_fn(f"⚡ BẮT ĐẦU ĐĂNG NHẬP SONG SONG PIPELINE ({total} CLIENT | {len(batches)} ĐỢT)")
+    log_fn("=" * 60)
+
+    if not _ensure_aproxy_running(game_dir, aproxy_exe, log_fn=log_fn, cancel_check=cancel_check):
+        return 0
+
+    success_count = 0
+    for b_idx, batch in enumerate(batches, 1):
+        if cancel_check():
+            log_fn("\n[!] Đã hủy đăng nhập song song.")
+            break
+
+        log_fn(f"\n================ ĐỢT {b_idx}/{len(batches)} ({len(batch)} CLIENT SONG SONG) ================")
+
+        # --- PHA 1: MỞ SONG SONG TẤT CẢ CLIENT EXE TRONG ĐỢT ---
+        launched = []
+        known_ps_hwnds = {h for h, *_ in find_powershell_verify_dialog()}
+        log_fn(f"[PHA 1/4] Khởi chạy song song {len(batch)} cửa sổ game...")
+
+        for idx, client in enumerate(batch):
+            if cancel_check():
+                break
+            c_name = client.get("name", f"Client #{idx+1}")
+            c_exe = client.get("exe", "alogin-F03.exe")
+            exe_path = os.path.join(game_dir, c_exe) if not os.path.isabs(c_exe) else c_exe
+            if not os.path.exists(exe_path):
+                log_fn(f"  [!] LỖI: Không tìm thấy {exe_path}, bỏ qua {c_name}!")
+                continue
+            proc = subprocess.Popen([exe_path], cwd=game_dir)
+            log_fn(f"  [+] Đã mở {os.path.basename(exe_path)} (PID: {proc.pid}) -> {c_name}")
+            launched.append({
+                "name": c_name,
+                "exe": c_exe,
+                "pid": proc.pid,
+                "user": client.get("user", "bgdF03"),
+                "pass": client.get("pass", "111111"),
+                "email": client.get("email", "backspace.noob@gmail.com"),
+                "char_slot": int(client.get("char_slot", 1)),
+                "ps_hwnd": None,
+                "otp_triggered_at": None,
+                "otp": None,
+            })
+            time.sleep(0.4)
+
+        if not launched or cancel_check():
+            continue
+
+        # Chờ ngắn 1.5s để các cửa sổ khởi tạo song song
+        for _ in range(3):
+            if cancel_check():
+                break
+            time.sleep(0.5)
+
+        # --- PHA 2: THAO TÁC NHANH BƯỚC 3 -> BƯỚC 8 CHO TỪNG CỬA SỔ ---
+        log_fn(f"\n[PHA 2/4] Nhập tài khoản & kích hoạt gửi OTP cho {len(launched)} client...")
+        ready_for_otp = []
+        for item in launched:
+            if cancel_check():
+                break
+            ok = _drive_client_to_otp(item, known_ps_hwnds, log_fn=log_fn, cancel_check=cancel_check)
+            if ok:
+                ready_for_otp.append(item)
+
+        if not ready_for_otp or cancel_check():
+            continue
+
+        # --- PHA 3: LẤY OTP SONG SONG TỪ TẤT CẢ GMAIL CÙNG LÚC ---
+        log_fn(f"\n[PHA 3/4] Đang chờ & lấy OTP SONG SONG cho {len(ready_for_otp)} Gmail...")
+
+        def _fetch_worker(it: dict):
+            # Chỉ chờ phần thời gian còn thiếu của mốc 10s kể từ lúc client này bấm chọn nhân vật
+            elapsed = time.time() - (it["otp_triggered_at"] or time.time())
+            wait_left = max(0.0, 10.0 - elapsed)
+            if wait_left > 0.2:
+                log_fn(f"  ⏱️ [{it['name']}] Chờ thêm {wait_left:.1f}s để mail OTP về ({it['email']})...")
+                end_t = time.time() + wait_left
+                while time.time() < end_t:
+                    if cancel_check():
+                        return it, None
+                    time.sleep(0.25)
+            if cancel_check():
+                return it, None
+            log_fn(f"  📧 [{it['name']}] Đang đọc OTP song song từ {it['email']}...")
+            code = fetch_otp(accounts_json, it["email"], otp_script_dir, log_fn=log_fn)
+            return it, code
+
+        with ThreadPoolExecutor(max_workers=len(ready_for_otp)) as pool:
+            futures = [pool.submit(_fetch_worker, it) for it in ready_for_otp]
+            for fut in as_completed(futures):
+                if cancel_check():
+                    break
+                it, code = fut.result()
+                it["otp"] = code
+                if code:
+                    log_fn(f"  [✓] [{it['name']}] ĐÃ NHẬN OTP: {code}")
+                else:
+                    log_fn(f"  [!] [{it['name']}] KHÔNG LẤY ĐƯỢC OTP từ {it['email']}!")
+
+        if cancel_check():
+            continue
+
+        # --- PHA 4: DÁN OTP VÀO ĐÚNG HWND POWERSHELL CỦA TỪNG CLIENT ---
+        log_fn(f"\n[PHA 4/4] Dán OTP vào từng hộp thoại Verify Code...")
+        used_hwnds = set()
+        for it in ready_for_otp:
+            if cancel_check():
+                break
+            otp = it.get("otp")
+            if not otp:
+                continue
+
+            ps_hwnd = it.get("ps_hwnd")
+            if not ps_hwnd or not IsWindow(ps_hwnd):
+                # Tìm hộp thoại chưa dùng còn mở
+                dialogs = [d for d in find_powershell_verify_dialog() if d[0] not in used_hwnds]
+                if dialogs:
+                    ps_hwnd = dialogs[0][0]
+
+            if not ps_hwnd:
+                log_fn(f"  [!] [{it['name']}] Không tìm thấy hộp thoại Verify Code để dán OTP '{otp}'.")
+                continue
+
+            used_hwnds.add(ps_hwnd)
+            pyperclip.copy(otp)
+            force_foreground_window(ps_hwnd)
+            time.sleep(0.35)
+            pyautogui.hotkey("ctrl", "a")
+            time.sleep(0.1)
+            pyautogui.hotkey("ctrl", "v")
+            time.sleep(0.2)
+            pyautogui.press("enter")
+            time.sleep(0.4)
+            success_count += 1
+            log_fn(f"  [🎉] [{it['name']}] Đã dán OTP '{otp}' vào HWND {ps_hwnd} -> ĐĂNG NHẬP THÀNH CÔNG!")
+
+    elapsed_all = time.time() - t_start_all
+    log_fn(f"\n🏁 KẾT QUẢ SONG SONG: {success_count}/{total} client đăng nhập thành công trong {elapsed_all:.1f}s!")
+    return success_count
+
+
+def run_multi_client_logins(clients_to_run: list, log_fn=print, cancel_check=lambda: False, parallel: bool = False) -> int:
+    if parallel and len(clients_to_run) > 1:
+        return run_parallel_client_logins(clients_to_run, log_fn=log_fn, cancel_check=cancel_check)
+
     total = len(clients_to_run)
     success_count = 0
-    log_fn(f"\n🚀 BẮT ĐẦU ĐĂNG NHẬP HÀNG LOẠT ({total} CLIENT)...")
+    log_fn(f"\n🚀 BẮT ĐẦU ĐĂNG NHẬP HÀNG LOẠT TUẦN TỰ ({total} CLIENT)...")
 
     for idx, client in enumerate(clients_to_run):
         if cancel_check():
@@ -698,6 +1092,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Tự động đăng nhập WLO (Wonderland Online)")
     parser.add_argument("--client", help="ID của client trong clients_config.json")
     parser.add_argument("--all", action="store_true", help="Đăng nhập tất cả client đã bật")
+    parser.add_argument("--parallel", action="store_true", help="Chạy song song Pipeline khi dùng --all")
     parser.add_argument("--exe", default="alogin-F03.exe", help="Tên file exe client")
     parser.add_argument("--account", default="bgdF03", help="Tên tài khoản")
     parser.add_argument("--password", default="111111", help="Mật khẩu tài khoản")
@@ -733,7 +1128,7 @@ if __name__ == "__main__":
         if not enabled_clients:
             print("[-] Không có client nào được bật (enabled: true) trong clients_config.json!")
         else:
-            run_multi_client_logins(enabled_clients)
+            run_multi_client_logins(enabled_clients, parallel=args.parallel)
 
     elif args.client:
         configs = load_clients_config()
