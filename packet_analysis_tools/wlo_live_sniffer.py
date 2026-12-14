@@ -336,44 +336,56 @@ hookSend('ws2_32.dll');
 # QUẢN LÝ LẮNG NGHE & HIỂN THỊ
 # ==============================================================================
 class WLOLiveSniffer:
-    def __init__(self, target_process="alogin-F02.exe", target_pid=None,
+    def __init__(self, target_process=None, target_pid=None, targets=None,
                  filter_opcode=None, filter_dir=None, no_ping=False,
                  save_file=None, show_hex=False):
-        self.target_process = target_process
-        self.target_pid = target_pid
+        self.targets = targets or []
+        if not self.targets:
+            if target_pid:
+                self.targets = [(target_pid, target_process or f"PID-{target_pid}")]
+            elif target_process:
+                self.targets = [(None, target_process)]
+
         self.filter_opcode = filter_opcode
         self.filter_dir = filter_dir
         self.no_ping = no_ping
         self.save_file = save_file
         self.show_hex = show_hex
 
-        self.c2s_dissector = WLOStreamDissector()
-        self.s2c_dissector = WLOStreamDissector()
         self.packet_count = 0
         self.start_time = time.time()
         self.running = False
         self.log_handle = None
+        self.log_lock = threading.Lock()
+
+        # Mỗi client sở hữu cặp Stream Dissector riêng
+        self.clients = {}  # key -> {'name': str, 'pid': int, 'c2s': WLOStreamDissector(), 's2c': WLOStreamDissector(), 'session': None, 'script': None}
 
         if self.save_file:
             self.log_handle = open(self.save_file, "a", encoding="utf-8")
 
-    def on_frida_message(self, message, raw_data):
+    def on_client_frida_message(self, client_key, message, raw_data):
         if not raw_data:
             return
 
+        client = self.clients.get(client_key)
+        if not client:
+            return
+
+        proc_name = client["name"]
         payload = message.get("payload", {})
         dir_name = payload.get("dir", "send")
         is_send = (dir_name == "send")
 
         direction_str = "C->S" if is_send else "S->C"
-        dissector = self.c2s_dissector if is_send else self.s2c_dissector
+        dissector = client["c2s"] if is_send else client["s2c"]
 
         packets = dissector.feed(raw_data)
 
         for opcode, subcode, data, raw_pkt in packets:
-            self.handle_packet(direction_str, opcode, subcode, data, raw_pkt)
+            self.handle_packet(direction_str, opcode, subcode, data, raw_pkt, proc_name=proc_name)
 
-    def handle_packet(self, direction, opcode, subcode, data, raw_pkt):
+    def handle_packet(self, direction, opcode, subcode, data, raw_pkt, proc_name=None):
         if self.no_ping and opcode == 0x08:
             return
 
@@ -383,7 +395,10 @@ class WLOLiveSniffer:
         if self.filter_opcode is not None and opcode != self.filter_opcode:
             return
 
-        self.packet_count += 1
+        with self.log_lock:
+            self.packet_count += 1
+            pkt_num = self.packet_count
+
         elapsed = time.time() - self.start_time
         timestamp = datetime.now().strftime("%H:%M:%S.%f")[:-3]
 
@@ -397,16 +412,20 @@ class WLOLiveSniffer:
         if len(hex_preview) > 32 and not self.show_hex:
             hex_preview = hex_preview[:32] + "..."
 
+        tag_proc = f"[{proc_name:<14} | {direction}]" if proc_name else f"[{direction}]"
+
         # Định dạng dòng lưu file
-        line_plain = f"[{timestamp}] [+{elapsed:7.2f}s] [#{self.packet_count:<5}] {direction} Op:0x{opcode:02X} ({op_name:<18}) Sub:{sub_str:<4} Len:{len(data)+2:<3}"
+        line_plain = f"[{timestamp}] [+{elapsed:7.2f}s] [#{pkt_num:<5}] {tag_proc} Op:0x{opcode:02X} ({op_name:<18}) Sub:{sub_str:<4} Len:{len(data)+2:<3}"
         if interp:
             line_plain += f" | {interp}"
         line_plain += f" | Hex: {hex_preview}"
 
         # In có màu trên console
         dir_color = Colors.CYAN if direction == "C->S" else Colors.YELLOW
+        pname_color = f"{Colors.BLUE}[{proc_name:<14}]{Colors.RESET} " if proc_name else ""
         line_color = (
             f"{Colors.GRAY}[{timestamp}]{Colors.RESET} "
+            f"{pname_color}"
             f"{Colors.BOLD}{dir_color}{direction}{Colors.RESET} "
             f"Op:{Colors.BOLD}0x{opcode:02X}{Colors.RESET} ({Colors.GREEN}{op_name:<18}{Colors.RESET}) "
             f"Sub:{sub_str:<4} "
@@ -418,40 +437,58 @@ class WLOLiveSniffer:
 
         print(line_color, flush=True)
 
-        if self.log_handle:
-            self.log_handle.write(line_plain + "\n")
-            self.log_handle.flush()
+        with self.log_lock:
+            if self.log_handle:
+                self.log_handle.write(line_plain + "\n")
+                self.log_handle.flush()
 
     def start(self):
         print("=" * 80)
         print("           WLO LIVE PACKET SNIFFER & TRANSLATOR (FRIDA)")
         print("=" * 80)
 
-        session = None
-        target_name = ""
+        dev = frida.get_local_device()
+        attached_count = 0
 
-        try:
-            if self.target_pid:
-                print(f"[*] Dang dinh kem vao PID: {self.target_pid} ...")
-                session = frida.attach(self.target_pid)
-                target_name = f"PID {self.target_pid}"
-            else:
-                print(f"[*] Dang dinh kem vao tien trinh: {self.target_process} ...")
-                session = frida.attach(self.target_process)
-                target_name = self.target_process
+        for pid, name in self.targets:
+            client_key = pid if pid is not None else name
+            self.clients[client_key] = {
+                "name": name or f"PID-{pid}",
+                "pid": pid,
+                "c2s": WLOStreamDissector(),
+                "s2c": WLOStreamDissector(),
+                "session": None,
+                "script": None
+            }
+            try:
+                if pid:
+                    print(f"[*] Dang dinh kem vao PID: {pid} ({name}) ...")
+                    session = dev.attach(pid)
+                else:
+                    print(f"[*] Dang dinh kem vao tien trinh: {name} ...")
+                    session = dev.attach(name)
 
-            print(f"[+] Dinh kem thanh cong vao {target_name}!")
-        except Exception as e:
-            print(f"[!] Khong the dinh kem vao tien trinh: {e}")
-            print("[*] Goi y: Hay kiem tra xem game da duoc mo chua (tasklist /FI \"IMAGENAME eq alogin*\")")
+                script = session.create_script(FRIDA_JS)
+
+                def make_handler(ckey):
+                    return lambda msg, data: self.on_client_frida_message(ckey, msg, data)
+
+                script.on("message", make_handler(client_key))
+                script.load()
+
+                self.clients[client_key]["session"] = session
+                self.clients[client_key]["script"] = script
+                attached_count += 1
+                print(f"[+] Dinh kem thanh cong vao {name} (PID: {pid})!")
+            except Exception as e:
+                print(f"[!] Khong the dinh kem vao {name} ({pid}): {e}")
+
+        if attached_count == 0:
+            print("[!] Khong co tien trinh nao duoc dinh kem thanh cong. Thoat.")
             return
 
-        print("[*] Dang nap ma Hook ws2_32.dll (send / recv) ...")
-        script = session.create_script(FRIDA_JS)
-        script.on("message", self.on_frida_message)
-        script.load()
-
-        print("[+] Hook thanh cong! Dang lang nghe goi tin trong thoi gian thuc...")
+        print("\n[+] Hook thanh cong! Dang lang nghe goi tin trong thoi gian thuc...")
+        print(f"    - So luong client giam sat: {attached_count}")
         print(f"    - Loc Ping/Heartbeat (0x08): {'BAT (An ping)' if self.no_ping else 'TAT (Hien ca ping)'}")
         if self.filter_opcode is not None:
             print(f"    - Chi hien thi Opcode: 0x{self.filter_opcode:02X}")
@@ -459,6 +496,10 @@ class WLOLiveSniffer:
             print(f"    - Chi hien thi Huong: {self.filter_dir}")
         if self.save_file:
             print(f"    - Ghi log vao file: {self.save_file}")
+            with self.log_lock:
+                if self.log_handle:
+                    self.log_handle.write(f"\n=== BAT DAU GHI LOG WLO PACKET ({attached_count} CLIENTS): {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+                    self.log_handle.flush()
         print("=" * 80)
         print(">> Thuc hien cac thao tac trong game (di chuyen, danh NPC, chat, vao phu ban...)")
         print(">> Nhan [Ctrl + C] de dung lang nghe.\n")
@@ -471,17 +512,23 @@ class WLOLiveSniffer:
             print("\n[*] Nhan tin hieu dung tu ban phim (Ctrl+C)...")
         finally:
             self.running = False
-            try:
-                session.detach()
-                print("[+] Da ngat ket noi Hook an toan.")
-            except Exception:
-                pass
+            for ckey, client in self.clients.items():
+                try:
+                    if client.get("script"):
+                        client["script"].unload()
+                    if client.get("session"):
+                        client["session"].detach()
+                except Exception:
+                    pass
+            print("[+] Da ngat ket noi Hook toan bo tien trinh an toan.")
 
-            if self.log_handle:
-                self.log_handle.close()
-                print(f"[+] Da dong file log: {self.save_file}")
+            with self.log_lock:
+                if self.log_handle:
+                    self.log_handle.close()
+                    print(f"[+] Da dong file log: {self.save_file}")
 
             print(f"[*] Tong so goi tin da bat duoc: {self.packet_count}")
+
 
 # ==============================================================================
 # TỰ ĐỘNG TÌM KIẾM TIẾN TRÌNH ALOGIN ĐANG CHẠY
@@ -496,12 +543,15 @@ def find_alogin_processes():
                 processes.append((p.pid, p.name))
     except Exception:
         pass
+    processes.sort(key=lambda x: x[1].lower())
     return processes
+
 
 def main():
     parser = argparse.ArgumentParser(description="WLO Live Packet Sniffer & Translator (Frida-based)")
     parser.add_argument("-p", "--process", default=None, help="Ten tien trinh game (VD: alogin-F02.exe, alogin.exe)")
     parser.add_argument("--pid", type=int, default=None, help="PID cua tien trinh game can lang nghe")
+    parser.add_argument("-a", "--all", action="store_true", help="Lang nghe dong thoi TAT CA cac tien trinh alogin*.exe dang mo")
     parser.add_argument("-o", "--opcode", type=lambda x: int(x, 0), default=None, help="Loc theo ma Opcode (VD: 0x32, 0x14, 0x06)")
     parser.add_argument("-d", "--dir", choices=["C->S", "S->C"], default=None, help="Loc theo chieu goi (C->S hoac S->C)")
     parser.add_argument("--no-ping", action="store_true", help="An cac goi tin Ping/Heartbeat (0x08) de tranh roi mat")
@@ -510,39 +560,42 @@ def main():
 
     args = parser.parse_args()
 
-    target_process = args.process
-    target_pid = args.pid
-
-    # Nếu không chỉ định process hoặc pid, tìm các tiến trình alogin đang chạy
-    if not target_process and not target_pid:
+    targets = []
+    if args.all:
+        running_procs = find_alogin_processes()
+        if not running_procs:
+            print("[!] Khong tim thay tien trinh alogin*.exe nao dang chay!")
+            sys.exit(1)
+        targets = running_procs
+    elif args.process or args.pid:
+        targets = [(args.pid, args.process or f"PID-{args.pid}")]
+    else:
         running_procs = find_alogin_processes()
         if not running_procs:
             print("[!] Khong tim thay tien trinh alogin*.exe nao dang chay!")
             print("[*] Vui long mo game truoc hoac chi dinh PID: python wlo_live_sniffer.py --pid <PID>")
             sys.exit(1)
 
-        # Ưu tiên alogin-F02.exe nếu có
-        f02_proc = [p for p in running_procs if "f02" in p[1].lower()]
-        if f02_proc:
-            target_pid, target_process = f02_proc[0]
-            print(f"[*] Phat hien {target_process} (PID: {target_pid}). Tu dong chon.")
-        elif len(running_procs) == 1:
-            target_pid, target_process = running_procs[0]
-            print(f"[*] Phat hien {target_process} (PID: {target_pid}). Tu dong chon.")
+        if len(running_procs) == 1:
+            targets = running_procs
+            print(f"[*] Phat hien 1 tien trinh {running_procs[0][1]} (PID: {running_procs[0][0]}). Tu dong chon.")
         else:
-            print("[*] Tim thay nhieu tien trinh alogin dang chay:")
+            print("[*] Tim thay cac tien trinh alogin dang chay:")
             for i, (p_pid, p_name) in enumerate(running_procs):
                 print(f"    [{i+1}] {p_name} (PID: {p_pid})")
+            print(f"    [A] Tat ca {len(running_procs)} tien trinh tren (Dong thoi tat ca client)")
             try:
-                choice = input(f"Chon tien trinh [1-{len(running_procs)}] (Mac dinh 1): ").strip()
-                idx = int(choice) - 1 if choice else 0
-                target_pid, target_process = running_procs[idx]
+                choice = input(f"Chon tien trinh [1-{len(running_procs)} hoac A] (Mac dinh A): ").strip()
+                if not choice or choice.lower() in ("a", "all", "0"):
+                    targets = running_procs
+                else:
+                    idx = int(choice) - 1
+                    targets = [running_procs[idx]]
             except Exception:
-                target_pid, target_process = running_procs[0]
+                targets = running_procs
 
     sniffer = WLOLiveSniffer(
-        target_process=target_process,
-        target_pid=target_pid,
+        targets=targets,
         filter_opcode=args.opcode,
         filter_dir=args.dir,
         no_ping=args.no_ping,
@@ -550,6 +603,7 @@ def main():
         show_hex=args.hex
     )
     sniffer.start()
+
 
 if __name__ == "__main__":
     main()
